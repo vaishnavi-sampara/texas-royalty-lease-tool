@@ -42,6 +42,29 @@ def test_join_rate_99pct():
     assert match_rate >= 0.99, f"Join rate {match_rate:.1%} is below 99%"
 
 
+def test_wells_match_sample_leases():
+    """Counts must equal the reference `wells` column for every sample lease."""
+    well_counts = load_well_counts(SAMPLE_WELLS)
+    leases = pd.read_parquet(SAMPLE_LEASES)
+    assert len(leases) == 190
+    merged = leases[["lease_key", "wells"]].merge(
+        well_counts, on="lease_key", how="left", suffixes=("_expected", "_actual")
+    )
+    mismatches = merged[merged["wells_expected"] != merged["wells_actual"]]
+    assert mismatches.empty, f"Well counts differ:\n{mismatches.to_string()}"
+
+
+def test_recompleted_well_counted_once():
+    """Lease 32269 has WELL_NO "1" and "1 C" on the same API number: 1 well."""
+    df = load_well_counts(SAMPLE_WELLS).set_index("lease_key")
+    assert df.loc["08-32269-O", "wells"] == 1
+
+
+def test_district_filter():
+    assert load_well_counts(SAMPLE_WELLS)["lease_key"].str.startswith("08-").all()
+    assert load_well_counts(SAMPLE_WELLS, district="7B").empty
+
+
 def test_save_writes_readable_parquet(tmp_path):
     out = tmp_path / "well_counts.parquet"
     df = save_well_counts(SAMPLE_WELLS, out_path=out)
