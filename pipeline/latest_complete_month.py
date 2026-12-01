@@ -9,9 +9,10 @@ incomplete (is_complete = False), as described in docs/data_contracts.md.
 Definitions used here:
 - A lease is producing in a month if oil_bbl > 0 or gas_mcf > 0 (nulls count as 0).
 - The normal number of producing leases is the median monthly count over the
-  12 months before the most recent 12 months in the table (or as many of those
-  months as exist, if the table has less than 24 months). This is a choice
-  made for this module, not something fixed by the data contract.
+  12 months before the most recent 6 months in the table (or as many of those
+  months as exist, if the table is shorter). Both numbers are parameters
+  (baseline_months and baseline_offset_months). The recent window is used
+  because District 08 has been growing, so an older baseline would be too low.
 - The latest complete month is the latest month whose count is at least
   95% of that normal number.
 - Rows with no year_month are left out of the counts and flagged incomplete.
@@ -30,7 +31,8 @@ from pathlib import Path
 import duckdb
 
 THRESHOLD = 0.95
-BASELINE_MONTHS = 12
+BASELINE_MONTHS = 12         # how many months the normal count is measured over
+BASELINE_OFFSET_MONTHS = 6   # how many of the most recent months are skipped first
 DEFAULT_PATH = Path("data/processed/production.parquet")
 
 # Producing leases per month, and how many months back from the newest month.
@@ -47,7 +49,7 @@ GROUP BY year_month
 """
 
 # Latest month with at least `threshold` x the normal number of producing leases.
-# $1 = threshold, $2 = baseline_months
+# $1 = threshold, $2 = baseline_months, $3 = baseline_offset_months
 LATEST_COMPLETE_SQL = """
 WITH monthly AS (
 """ + MONTHLY_PRODUCING_SQL + """
@@ -55,7 +57,7 @@ WITH monthly AS (
 baseline AS (
     SELECT median(producing_leases) AS normal_producing_leases
     FROM monthly
-    WHERE months_back > $2 AND months_back <= 2 * $2
+    WHERE months_back > $3 AND months_back <= $3 + $2
 )
 SELECT
     max(m.year_month) AS latest_complete_month,
@@ -79,27 +81,32 @@ def latest_complete_month(
     table: str = "production",
     threshold: float = THRESHOLD,
     baseline_months: int = BASELINE_MONTHS,
+    baseline_offset_months: int = BASELINE_OFFSET_MONTHS,
 ) -> dt.date:
     """Return the latest month with at least `threshold` of the normal number of producing leases.
+
+    The normal number is the median monthly count over `baseline_months` months,
+    after skipping the most recent `baseline_offset_months` months.
 
     Raises ValueError if the table has too few months to measure a baseline,
     or if no month reaches the threshold.
     """
     table = _check_table_name(table)
     n_months = con.execute(f"SELECT count(DISTINCT year_month) FROM {table}").fetchone()[0]
-    if n_months <= baseline_months:
+    if n_months <= baseline_offset_months:
         raise ValueError(
-            f"Need more than {baseline_months} months of data to measure a baseline; found {n_months}."
+            f"Need more than {baseline_offset_months} months of data to measure a baseline; found {n_months}."
         )
 
     latest, normal = con.execute(
-        LATEST_COMPLETE_SQL.format(table=table), [threshold, baseline_months]
+        LATEST_COMPLETE_SQL.format(table=table), [threshold, baseline_months, baseline_offset_months]
     ).fetchone()
     if normal is None or normal == 0:
         raise ValueError("The baseline months have no producing leases.")
     if latest is None:
         raise ValueError(f"No month reaches {threshold:.0%} of the normal number of producing leases.")
-    return latest
+    # year_month may be stored as a timestamp (as in data/sample); always return a date.
+    return latest.date() if isinstance(latest, dt.datetime) else latest
 
 
 def flag_incomplete_months(
@@ -107,6 +114,7 @@ def flag_incomplete_months(
     table: str = "production",
     threshold: float = THRESHOLD,
     baseline_months: int = BASELINE_MONTHS,
+    baseline_offset_months: int = BASELINE_OFFSET_MONTHS,
 ) -> duckdb.DuckDBPyRelation:
     """Return the table with is_complete = True up to the latest complete month and False after it.
 
@@ -114,7 +122,7 @@ def flag_incomplete_months(
     otherwise it is added as the last column.
     """
     table = _check_table_name(table)
-    latest = latest_complete_month(con, table, threshold, baseline_months)
+    latest = latest_complete_month(con, table, threshold, baseline_months, baseline_offset_months)
     return con.sql(_flag_sql(con, table), params=[latest])
 
 
