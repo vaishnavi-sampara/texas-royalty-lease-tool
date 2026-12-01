@@ -1,4 +1,5 @@
 import datetime as dt
+from pathlib import Path
 
 import duckdb
 import pandas as pd
@@ -79,16 +80,23 @@ def test_gas_only_leases_count_as_producing():
     assert latest_complete_month(con) == month(24)
 
 
-def test_normal_comes_from_the_12_months_before_the_last_12():
-    # Months 0-13 have 100 producing leases, months 14-25 have 60. The baseline is
-    # months 2-13 (12 to 24 months back), so normal = 100 and the recent months at 60
-    # are all below 95%. If all months were used instead, the result would differ.
-    con = connect(make_production([100] * 14 + [60] * 12))
-    assert latest_complete_month(con) == month(13)
+def test_normal_comes_from_the_12_months_before_the_most_recent_6():
+    # 26 months: months 0-7 have 100 producing leases, months 8-19 have 60, months 20-25 have 58.
+    # The baseline is months 8-19 (the 12 months before the most recent 6), so normal = 60
+    # and 58 (96.7%) is still complete: the latest complete month is the last one.
+    con = connect(make_production([100] * 8 + [60] * 12 + [58] * 6))
+    assert latest_complete_month(con) == month(25)
+
+
+def test_baseline_offset_is_a_parameter():
+    # Same data with the old 12-month offset: the baseline (months 2-13) mixes 100s and 60s,
+    # normal = 80, so only months at 100 reach 95% and the answer moves back to month 7.
+    con = connect(make_production([100] * 8 + [60] * 12 + [58] * 6))
+    assert latest_complete_month(con, baseline_offset_months=12) == month(7)
 
 
 def test_shorter_history_uses_the_months_available_for_the_baseline():
-    # 14 months: the baseline is just months 0-1, which still gives a sensible answer.
+    # 14 months: the baseline is months 0-7 (all that exist before the most recent 6).
     con = connect(make_production([100] * 13 + [50]))
     assert latest_complete_month(con) == month(12)
 
@@ -154,9 +162,10 @@ def test_replaces_an_existing_is_complete_column():
     assert flagged[flagged.year_month <= ts(24)].is_complete.all()
 
 
-def test_needs_more_than_a_baseline_of_months():
-    con = connect(make_production([100] * 12))
-    with pytest.raises(ValueError, match="more than 12 months"):
+def test_needs_more_than_the_offset_months():
+    # With only 6 months there is nothing before the most recent 6 to use as a baseline.
+    con = connect(make_production([100] * 6))
+    with pytest.raises(ValueError, match="more than 6 months"):
         latest_complete_month(con)
 
 
@@ -192,3 +201,16 @@ def test_main_writes_flagged_parquet(tmp_path):
     assert len(flagged) == len(df)
     assert (when > ts(24)).sum() == 200 and not flagged.loc[when > ts(24), "is_complete"].any()
     assert flagged.loc[when <= ts(24), "is_complete"].all()
+
+
+SAMPLE_PRODUCTION = Path(__file__).resolve().parents[1] / "data" / "sample" / "production.parquet"
+
+
+def test_sample_data_returns_july_2026():
+    con = duckdb.connect()
+    con.execute(
+        "CREATE TABLE production AS SELECT * FROM read_parquet($1)", [SAMPLE_PRODUCTION.as_posix()]
+    )
+    result = latest_complete_month(con)
+    assert result == dt.date(2026, 7, 1)
+    assert type(result) is dt.date  # a date, not a datetime, even though year_month is a timestamp
