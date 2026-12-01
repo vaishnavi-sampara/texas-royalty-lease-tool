@@ -1,4 +1,9 @@
-"""Load and standardize EIA monthly WTI and Henry Hub spot prices."""
+"""Load and standardize EIA monthly WTI and Henry Hub spot prices.
+
+Monthly refresh data sources (download the monthly CSV from each page into data/raw/):
+- WTI Crude Oil (Cushing, OK): https://www.eia.gov/dnav/pet/hist/rwtcM.htm
+- Henry Hub Natural Gas: https://www.eia.gov/dnav/ng/hist/rngwhhdm.htm
+"""
 
 from __future__ import annotations
 
