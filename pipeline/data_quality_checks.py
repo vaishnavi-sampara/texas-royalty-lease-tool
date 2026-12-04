@@ -87,7 +87,12 @@ def _rows(df: pd.DataFrame, mask: pd.Series) -> str:
     """Example rows (lease_key and year_month where present) for an error message."""
     cols = [c for c in ("lease_key", "year_month") if c in df.columns]
     bad = df.loc[mask, cols].head(MAX_EXAMPLES + 1)
-    return _examples(" ".join(str(v) for v in row) for row in bad.itertuples(index=False))
+    return _examples(" ".join(_show(v) for v in row) for row in bad.itertuples(index=False))
+
+
+def _show(value) -> str:
+    """Months as YYYY-MM, everything else as is."""
+    return f"{value:%Y-%m}" if isinstance(value, dt.date) and not pd.isna(value) else str(value)
 
 
 # ---------------------------------------------------------------------------
