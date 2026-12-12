@@ -1,6 +1,6 @@
 """Build the District 08 production table from OG_LEASE_CYCLE_DATA_TABLE.dsv.
 
-The raw file is about 13 GB and '}'-delimited, so it is read in chunks.
+The raw file is about 13 GB and '}'-delimited. DuckDB reads it in one query.
 Output: data/processed/production.parquet, in the format from docs/data_contracts.md.
 
 DISTRICT_NO in the dump is an internal code, not the district. District 08 is
@@ -15,6 +15,7 @@ import argparse
 import csv
 from pathlib import Path
 
+import duckdb
 import pandas as pd
 
 DISTRICT = "08"
@@ -53,55 +54,57 @@ def read_chunks(dsv_path: Path, chunk_size: int = CHUNK_SIZE):
     )
 
 
-def filter_district_08(chunk: pd.DataFrame, start_month: int = START_MONTH) -> pd.DataFrame:
-    """Keep District 08 rows from start_month onward."""
-    name = chunk["DISTRICT_NAME"].fillna("").str.strip()
-    is_08 = (name == DISTRICT) | ((name == "") & (chunk["DISTRICT_NO"] == DISTRICT_NO))
-    in_period = chunk["CYCLE_YEAR_MONTH"].astype(int) >= start_month
-    return chunk[is_08 & in_period]
-
-
-def to_contract_format(chunk: pd.DataFrame, latest_complete_month: str = LATEST_COMPLETE_MONTH) -> pd.DataFrame:
-    """Turn raw rows into the production table columns."""
-    year_month = pd.to_datetime(chunk["CYCLE_YEAR_MONTH"], format="%Y%m").astype("datetime64[us]")
-    df = pd.DataFrame({
-        "lease_key": DISTRICT + "-" + chunk["LEASE_NO"] + "-" + chunk["OIL_GAS_CODE"],
-        "district": DISTRICT,
-        "oil_gas_code": chunk["OIL_GAS_CODE"],
-        "year_month": year_month,
-        "oil_bbl": chunk["LEASE_OIL_PROD_VOL"].astype(float) + chunk["LEASE_COND_PROD_VOL"],
-        "gas_mcf": chunk["LEASE_GAS_PROD_VOL"].astype(float) + chunk["LEASE_CSGD_PROD_VOL"],
-        "is_complete": year_month <= pd.Timestamp(latest_complete_month),
-    })
-    return df[DATA_CONTRACT_COLUMNS]
-
-
-def drop_never_producing(df: pd.DataFrame) -> pd.DataFrame:
-    """Drop leases with no oil or gas in any month (rule 3 in the data contract)."""
-    produced = (df["oil_bbl"] > 0) | (df["gas_mcf"] > 0)
-    producing_leases = df.loc[produced, "lease_key"].unique()
-    return df[df["lease_key"].isin(producing_leases)]
+# District 08 rows in the data contract format.
+# IDs are read as text to keep leading zeros.
+# quote='' because some lease names contain quotes.
+PRODUCTION_SQL = """
+WITH district_rows AS (
+    SELECT
+        $district || '-' || LEASE_NO || '-' || OIL_GAS_CODE AS lease_key,
+        $district AS district,
+        OIL_GAS_CODE AS oil_gas_code,
+        strptime(CYCLE_YEAR_MONTH, '%Y%m')::TIMESTAMP AS year_month,
+        CAST(LEASE_OIL_PROD_VOL AS DOUBLE) + CAST(LEASE_COND_PROD_VOL AS DOUBLE) AS oil_bbl,
+        CAST(LEASE_GAS_PROD_VOL AS DOUBLE) + CAST(LEASE_CSGD_PROD_VOL AS DOUBLE) AS gas_mcf
+    FROM read_csv($path, delim='}', header=true, quote='', escape='', all_varchar=true)
+    WHERE (trim(coalesce(DISTRICT_NAME, '')) = $district
+           OR (trim(coalesce(DISTRICT_NAME, '')) = '' AND DISTRICT_NO = $district_no))
+      AND CAST(CYCLE_YEAR_MONTH AS INTEGER) >= $start_month
+)
+SELECT *, year_month <= $latest_complete::TIMESTAMP AS is_complete
+FROM district_rows
+-- Rule 3: drop leases with no oil or gas in any month
+WHERE lease_key IN (SELECT lease_key FROM district_rows WHERE oil_bbl > 0 OR gas_mcf > 0)
+ORDER BY lease_key, year_month
+"""
 
 
 def load_production(
     dsv_path: Path,
-    chunk_size: int = CHUNK_SIZE,
     start_month: int = START_MONTH,
     latest_complete_month: str = LATEST_COMPLETE_MONTH,
 ) -> pd.DataFrame:
     """Return the District 08 production table, sorted by lease_key and year_month."""
-    parts = []
-    for chunk in read_chunks(dsv_path, chunk_size):
-        kept = filter_district_08(chunk, start_month)
-        if not kept.empty:
-            parts.append(to_contract_format(kept, latest_complete_month))
+    con = duckdb.connect()
+    try:
+        df = con.execute(PRODUCTION_SQL, {
+            "path": Path(dsv_path).as_posix(),
+            "district": DISTRICT,
+            "district_no": DISTRICT_NO,
+            "start_month": start_month,
+            "latest_complete": f"{latest_complete_month}-01",
+        }).df()
+    finally:
+        con.close()
 
-    if not parts:
+    if df.empty:
         raise ValueError(f"No District {DISTRICT} rows from {start_month} found in {dsv_path}")
 
-    # Rule 3 needs each lease's full history, so it runs after all chunks are read
-    df = drop_never_producing(pd.concat(parts, ignore_index=True))
-    return df.sort_values(["lease_key", "year_month"]).reset_index(drop=True)
+    # Same column types as the data contract
+    for col in ["lease_key", "district", "oil_gas_code"]:
+        df[col] = df[col].astype("str")
+    df["year_month"] = df["year_month"].astype("datetime64[us]")
+    return df[DATA_CONTRACT_COLUMNS]
 
 
 def save_production(
