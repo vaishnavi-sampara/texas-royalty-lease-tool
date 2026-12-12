@@ -22,15 +22,36 @@ START_MONTH = SAMPLE_INFO["start_year"] * 100 + 1
 LATEST_COMPLETE = pd.Timestamp(SAMPLE_INFO["latest_complete_month"])
 
 
-def load_sample(chunk_size: int = 1_000_000) -> pd.DataFrame:
-    return load_production(SAMPLE_RAW, chunk_size, START_MONTH, SAMPLE_INFO["latest_complete_month"])
+def load_sample() -> pd.DataFrame:
+    return load_production(SAMPLE_RAW, START_MONTH, SAMPLE_INFO["latest_complete_month"])
 
 
-@pytest.mark.parametrize("chunk_size", [997, 1_000_000])
-def test_matches_sample_production(chunk_size):
-    # 997 splits leases across chunks; the result should be the same either way
+def test_matches_sample_production():
     expected = pd.read_parquet(SAMPLE_PRODUCTION)
-    pd.testing.assert_frame_equal(load_sample(chunk_size), expected)
+    pd.testing.assert_frame_equal(load_sample(), expected)
+
+
+def test_blank_district_name_falls_back_to_district_no(tmp_path):
+    # Blank DISTRICT_NAME counts as District 08 only when DISTRICT_NO is '10'
+    lines = SAMPLE_RAW.read_text().splitlines()
+    header = lines[0].split("}")
+    col = {name: i for i, name in enumerate(header)}
+    producing = next(
+        line.split("}") for line in lines[1:]
+        if int(line.split("}")[col["CYCLE_YEAR_MONTH"]]) >= START_MONTH
+        and float(line.split("}")[col["LEASE_OIL_PROD_VOL"]] or 0) > 0
+    )
+    rows = []
+    for district_no, lease_no in [("10", "900001"), ("08", "900002")]:
+        row = list(producing)
+        row[col["DISTRICT_NAME"]], row[col["DISTRICT_NO"]], row[col["LEASE_NO"]] = "", district_no, lease_no
+        rows.append("}".join(row))
+    raw = tmp_path / "lease_cycle.dsv"
+    raw.write_text("\n".join([lines[0], *rows]) + "\n")
+
+    keys = set(load_production(raw, START_MONTH, SAMPLE_INFO["latest_complete_month"])["lease_key"])
+    code = producing[col["OIL_GAS_CODE"]]
+    assert keys == {f"08-900001-{code}"}
 
 
 def test_schema_and_lease_key():
