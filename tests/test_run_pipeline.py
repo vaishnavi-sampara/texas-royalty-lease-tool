@@ -7,10 +7,18 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from pipeline.run_pipeline import main, run_pipeline
+from pipeline.run_pipeline import main, read_extract_dates, run_pipeline
 
 SAMPLE = Path(__file__).resolve().parents[1] / "data" / "sample"
 SAMPLE_INFO = json.loads((SAMPLE / "sample_info.json").read_text())
+SAMPLE_LEASE_CYCLE = SAMPLE / "raw" / "lease_cycle_sample.dsv"
+
+# The RRC date range table, copied from the Oct 2026 dump (the sample has no copy).
+DATE_RANGE_DSV = (
+    "OLDEST_PROD_CYCLE_YEAR_MONTH}NEWEST_PROD_CYCLE_YEAR_MONTH}NEWEST_SCHED_CYCLE_YEAR_MONTH}"
+    "GAS_EXTRACT_DATE}OIL_EXTRACT_DATE\n"
+    "199301}202608}202611}20-OCT-26}20-OCT-26\n"
+)
 
 # Small EIA downloads in the same format as the real files (the sample has no raw price files).
 WTI_CSV = """Cushing OK WTI Spot Price FOB
@@ -31,21 +39,22 @@ Aug 2026,2.95
 
 
 @pytest.fixture
-def raw_prices(tmp_path):
-    wti = tmp_path / "raw" / "wti.csv"
-    henry_hub = tmp_path / "raw" / "henry_hub.csv"
-    wti.parent.mkdir()
-    wti.write_text(WTI_CSV, encoding="utf-8")
-    henry_hub.write_text(HENRY_HUB_CSV, encoding="utf-8")
-    return wti, henry_hub
+def raw_files(tmp_path):
+    """The raw inputs after the lease cycle table: date range, WTI, Henry Hub."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "date_range.dsv").write_text(DATE_RANGE_DSV)
+    (raw / "wti.csv").write_text(WTI_CSV, encoding="utf-8")
+    (raw / "henry_hub.csv").write_text(HENRY_HUB_CSV, encoding="utf-8")
+    return raw / "date_range.dsv", raw / "wti.csv", raw / "henry_hub.csv"
 
 
 @pytest.fixture
-def run(tmp_path, raw_prices):
+def run(tmp_path, raw_files):
     out = tmp_path / "processed"
     vintage = run_pipeline(
-        SAMPLE / "raw" / "lease_cycle_sample.dsv",
-        *raw_prices,
+        SAMPLE_LEASE_CYCLE,
+        *raw_files,
         output_dir=out,
         rrc_download_date=dt.date(2026, 11, 10),
         run_date=dt.date(2026, 12, 8),
@@ -73,11 +82,11 @@ def test_is_complete_comes_from_the_cut_off(run):
     assert (production.loc[~production.is_complete, "year_month"] > latest).all()
 
 
-def test_cut_off_follows_the_data_not_a_fixed_month(tmp_path, raw_prices):
+def test_cut_off_follows_the_data_not_a_fixed_month(tmp_path, raw_files):
     # Keep the raw rows up to June 2026 and zero-fill June, as RRC does for months not
     # reported yet. The cut-off must move to May and flag June incomplete, which a
     # hard-coded July 2026 would get wrong.
-    lines = (SAMPLE / "raw" / "lease_cycle_sample.dsv").read_text().splitlines(keepends=True)
+    lines = SAMPLE_LEASE_CYCLE.read_text().splitlines(keepends=True)
     header = lines[0].rstrip("\n").split("}")
     month_col = header.index("CYCLE_YEAR_MONTH")
     volume_cols = [header.index(c) for c in header if c.endswith("_PROD_VOL")]
@@ -93,7 +102,7 @@ def test_cut_off_follows_the_data_not_a_fixed_month(tmp_path, raw_prices):
     short = tmp_path / "lease_cycle_to_june.dsv"
     short.write_text(lines[0] + "".join(kept))
 
-    vintage = run_pipeline(short, *raw_prices, output_dir=tmp_path / "processed")
+    vintage = run_pipeline(short, *raw_files, output_dir=tmp_path / "processed")
     production = pd.read_parquet(tmp_path / "processed" / "production.parquet")
     june = production.year_month == pd.Timestamp("2026-06")
     assert vintage["latest_complete_month"] == "2026-05"
@@ -113,6 +122,8 @@ def test_vintage_file(run):
     out, vintage = run
     expected = {
         "rrc_download_date": "2026-11-10",
+        "rrc_oil_extract_date": "2026-10-20",
+        "rrc_gas_extract_date": "2026-10-20",
         "latest_complete_month": "2026-07",
         "run_date": "2026-12-08",
     }
@@ -120,18 +131,19 @@ def test_vintage_file(run):
     assert json.loads((out / "vintage.json").read_text()) == expected
 
 
-def test_vintage_without_a_download_date(tmp_path, raw_prices):
-    vintage = run_pipeline(SAMPLE / "raw" / "lease_cycle_sample.dsv", *raw_prices, output_dir=tmp_path)
+def test_vintage_without_a_download_date(tmp_path, raw_files):
+    vintage = run_pipeline(SAMPLE_LEASE_CYCLE, *raw_files, output_dir=tmp_path)
     assert vintage["rrc_download_date"] is None
     assert vintage["run_date"] == dt.date.today().isoformat()
 
 
-def test_command_line(tmp_path, raw_prices, capsys):
+def test_command_line(tmp_path, raw_files, capsys):
     out = tmp_path / "processed"
     main([
-        "--lease-cycle", str(SAMPLE / "raw" / "lease_cycle_sample.dsv"),
-        "--wti", str(raw_prices[0]),
-        "--henry-hub", str(raw_prices[1]),
+        "--lease-cycle", str(SAMPLE_LEASE_CYCLE),
+        "--date-range", str(raw_files[0]),
+        "--wti", str(raw_files[1]),
+        "--henry-hub", str(raw_files[2]),
         "--output-dir", str(out),
         "--rrc-download-date", "2026-11-10",
     ])
@@ -143,3 +155,16 @@ def test_command_line(tmp_path, raw_prices, capsys):
 def test_command_line_rejects_a_bad_date(tmp_path):
     with pytest.raises(SystemExit):
         main(["--output-dir", str(tmp_path), "--rrc-download-date", "10/11/2026"])
+
+
+def test_extract_dates_read_from_the_dump(tmp_path):
+    path = tmp_path / "date_range.dsv"
+    path.write_text(DATE_RANGE_DSV.replace("}20-OCT-26}20-OCT-26", "}19-OCT-26}20-OCT-26"))
+    assert read_extract_dates(path) == {"oil": dt.date(2026, 10, 20), "gas": dt.date(2026, 10, 19)}
+
+
+def test_extract_dates_need_exactly_one_row(tmp_path):
+    path = tmp_path / "date_range.dsv"
+    path.write_text(DATE_RANGE_DSV + "199301}202609}202612}20-NOV-26}20-NOV-26\n")
+    with pytest.raises(ValueError, match="found 2"):
+        read_extract_dates(path)

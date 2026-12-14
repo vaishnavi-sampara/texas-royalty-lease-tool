@@ -1,11 +1,17 @@
 """One-command pipeline run.
 
 Runs the pipeline steps in order and writes the processed tables to one folder:
-1. production loader: data/processed/production.parquet, with is_complete set
-   from the latest-complete-month cut-off (no hard-coded month)
-2. price loader: data/processed/prices.csv
-3. data vintage: data/processed/vintage.json (RRC download date, latest
+1. production loader: production.parquet, with is_complete set from the
+   latest-complete-month cut-off (no hard-coded month)
+2. price loader: prices.csv
+3. data vintage: vintage.json (RRC download date, RRC extract dates, latest
    complete month, run date)
+
+The leases table builder (task 10) is not in the repo yet; it will be added as a
+step after production once it is merged.
+
+The RRC extract date is read from GP_DATE_RANGE_CYCLE_DATA_TABLE.dsv in the dump.
+The download date is not in the dump, so it is passed in (null if not given).
 
 Usage from the command line (defaults are the paths in data/raw/):
     python -m pipeline.run_pipeline --rrc-download-date 2026-11-10
@@ -18,16 +24,36 @@ import datetime as dt
 import json
 from pathlib import Path
 
+import duckdb
 import pandas as pd
 
 from pipeline import load_prices, load_production
 
+DEFAULT_DATE_RANGE_PATH = Path("data/raw/GP_DATE_RANGE_CYCLE_DATA_TABLE.dsv")
 DEFAULT_OUTPUT_DIR = Path("data/processed")
 VINTAGE_FILE = "vintage.json"
 
 
+def read_extract_dates(date_range_path: str | Path) -> dict:
+    """Read the oil and gas extract dates (e.g. '20-OCT-26') from the RRC date range table."""
+    safe = str(date_range_path).replace("\\", "/")
+    con = duckdb.connect()
+    try:
+        rows = con.execute(
+            f"SELECT OIL_EXTRACT_DATE, GAS_EXTRACT_DATE "
+            f"FROM read_csv('{safe}', delim='}}', header=true, all_varchar=true, quote='')"
+        ).fetchall()
+    finally:
+        con.close()
+    if len(rows) != 1:
+        raise ValueError(f"Expected one row in {date_range_path}, found {len(rows)}")
+    oil, gas = (dt.datetime.strptime(d.strip(), "%d-%b-%y").date() for d in rows[0])
+    return {"oil": oil, "gas": gas}
+
+
 def run_pipeline(
     lease_cycle_path: Path = load_production.DEFAULT_INPUT_PATH,
+    date_range_path: Path = DEFAULT_DATE_RANGE_PATH,
     wti_path: Path = load_prices.DEFAULT_WTI_PATH,
     henry_hub_path: Path = load_prices.DEFAULT_HENRY_HUB_PATH,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
@@ -51,8 +77,11 @@ def run_pipeline(
     print(f"    {len(prices):,} months ({prices['year_month'].min()} to {prices['year_month'].max()})")
 
     print("3/3 Vintage: saving the data vintage...")
+    extract = read_extract_dates(date_range_path)
     vintage = {
         "rrc_download_date": rrc_download_date.isoformat() if rrc_download_date else None,
+        "rrc_oil_extract_date": extract["oil"].isoformat(),
+        "rrc_gas_extract_date": extract["gas"].isoformat(),
         "latest_complete_month": f"{pd.Timestamp(latest):%Y-%m}",
         "run_date": (run_date or dt.date.today()).isoformat(),
     }
@@ -65,6 +94,7 @@ def run_pipeline(
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run the whole data pipeline.")
     parser.add_argument("--lease-cycle", type=Path, default=load_production.DEFAULT_INPUT_PATH)
+    parser.add_argument("--date-range", type=Path, default=DEFAULT_DATE_RANGE_PATH)
     parser.add_argument("--wti", type=Path, default=load_prices.DEFAULT_WTI_PATH)
     parser.add_argument("--henry-hub", type=Path, default=load_prices.DEFAULT_HENRY_HUB_PATH)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
@@ -74,7 +104,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
     run_pipeline(
-        args.lease_cycle, args.wti, args.henry_hub, args.output_dir, args.rrc_download_date
+        args.lease_cycle, args.date_range, args.wti, args.henry_hub,
+        args.output_dir, args.rrc_download_date,
     )
 
 
