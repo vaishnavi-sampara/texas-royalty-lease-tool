@@ -27,10 +27,10 @@ import datetime as dt
 import re
 from pathlib import Path
 
-import duckdb
 import pandas as pd
 
-from pipeline.latest_complete_month import latest_complete_month
+from pipeline.latest_complete_month import cut_off_month
+from pipeline.rrc_files import DISTRICT
 
 # Column types from docs/data_contracts.md.
 CONTRACT_COLUMNS = {
@@ -62,7 +62,7 @@ CONTRACT_COLUMNS = {
 }
 
 # The project covers RRC District 08 (data/sample/sample_info.json: "district": "08").
-DISTRICTS = ("08",)
+DISTRICTS = (DISTRICT,)
 OIL_GAS_CODES = ("O", "G")
 LEASE_KEY = re.compile(r"^[0-9A-Z]{2}-\d+-[OG]$")
 MAX_EXAMPLES = 3
@@ -267,13 +267,6 @@ def check_production_leases_in_leases(production: pd.DataFrame, leases: pd.DataF
 # ---------------------------------------------------------------------------
 # 6. is_complete matches the cut-off
 # ---------------------------------------------------------------------------
-
-def cut_off_month(production: pd.DataFrame) -> dt.date:
-    """The latest complete month from the cut-off module (pipeline/latest_complete_month.py)."""
-    con = duckdb.connect()
-    con.register("production", production)
-    return latest_complete_month(con, table="production")
-
 
 def check_is_complete_matches_cut_off(production: pd.DataFrame, cut_off: dt.date) -> list[str]:
     """is_complete is True up to and including the cut-off month and False after it.

@@ -29,6 +29,7 @@ import re
 from pathlib import Path
 
 import duckdb
+import pandas as pd
 
 THRESHOLD = 0.95
 BASELINE_MONTHS = 12         # how many months the normal count is measured over
@@ -107,6 +108,16 @@ def latest_complete_month(
         raise ValueError(f"No month reaches {threshold:.0%} of the normal number of producing leases.")
     # year_month may be stored as a timestamp (as in data/sample); always return a date.
     return latest.date() if isinstance(latest, dt.datetime) else latest
+
+
+def cut_off_month(production: pd.DataFrame) -> dt.date:
+    """The latest complete month of a production table held in a DataFrame."""
+    con = duckdb.connect()
+    try:
+        con.register("production", production)
+        return latest_complete_month(con, table="production")
+    finally:
+        con.close()
 
 
 def flag_incomplete_months(

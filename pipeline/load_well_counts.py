@@ -7,22 +7,18 @@ Output schema: lease_key (str), wells (int)
     the lease, per docs/data_contracts.md. A recompleted well can get a new
     WELL_NO (e.g. "1" and "1 C") but keeps its API number, so it counts once.
 
-The district filter uses DISTRICT_NAME (the official RRC district, e.g. "08"),
-which is also the district in lease_key. In the dump DISTRICT_NAME '08'
-corresponds to DISTRICT_NO code '10'.
+The district follows the shared rule in pipeline/rrc_files.py and is also the
+district in lease_key.
 """
 from pathlib import Path
 
 import duckdb
 import pandas as pd
 
-
-def _dsv(path: str | Path) -> str:
-    safe = str(path).replace("\\", "/")
-    return f"read_csv('{safe}', delim='}}', header=true, all_varchar=true, quote='')"
+from pipeline.rrc_files import DISTRICT, dsv_with_district_sql
 
 
-def load_well_counts(dsv_path: str | Path, district: str = "08") -> pd.DataFrame:
+def load_well_counts(dsv_path: str | Path, district: str = DISTRICT) -> pd.DataFrame:
     """Return a DataFrame with columns lease_key (str) and wells (int).
 
     Reads from OG_WELL_COMPLETION_DATA_TABLE.dsv (or the sample equivalent).
@@ -35,7 +31,7 @@ def load_well_counts(dsv_path: str | Path, district: str = "08") -> pd.DataFrame
             SELECT
                 DISTRICT_NAME || '-' || LEASE_NO || '-' || OIL_GAS_CODE AS lease_key,
                 COUNT(DISTINCT API_COUNTY_CODE || API_UNIQUE_NO)::INTEGER AS wells
-            FROM {_dsv(dsv_path)}
+            FROM {dsv_with_district_sql(dsv_path)}
             WHERE DISTRICT_NAME = ?
             GROUP BY DISTRICT_NAME, LEASE_NO, OIL_GAS_CODE
             ORDER BY lease_key
@@ -50,7 +46,7 @@ def load_well_counts(dsv_path: str | Path, district: str = "08") -> pd.DataFrame
 def save_well_counts(
     dsv_path: str | Path,
     out_path: str | Path = "data/processed/well_counts.parquet",
-    district: str = "08",
+    district: str = DISTRICT,
 ) -> pd.DataFrame:
     """Load well counts and write to Parquet. Returns the DataFrame."""
     df = load_well_counts(dsv_path, district)
