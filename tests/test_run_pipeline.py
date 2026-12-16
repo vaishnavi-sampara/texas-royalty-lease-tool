@@ -7,11 +7,13 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from pipeline.data_quality_checks import DataQualityError
 from pipeline.run_pipeline import main, read_extract_dates, run_pipeline
 
 SAMPLE = Path(__file__).resolve().parents[1] / "data" / "sample"
 SAMPLE_INFO = json.loads((SAMPLE / "sample_info.json").read_text())
 SAMPLE_LEASE_CYCLE = SAMPLE / "raw" / "lease_cycle_sample.dsv"
+SAMPLE_WELLS = SAMPLE / "raw" / "well_completion_sample.dsv"
 
 # The RRC date range table, copied from the Oct 2026 dump (the sample has no copy).
 DATE_RANGE_DSV = (
@@ -40,13 +42,13 @@ Aug 2026,2.95
 
 @pytest.fixture
 def raw_files(tmp_path):
-    """The raw inputs after the lease cycle table: date range, WTI, Henry Hub."""
+    """The raw inputs after the lease cycle table: wells, date range, WTI, Henry Hub."""
     raw = tmp_path / "raw"
     raw.mkdir()
     (raw / "date_range.dsv").write_text(DATE_RANGE_DSV)
     (raw / "wti.csv").write_text(WTI_CSV, encoding="utf-8")
     (raw / "henry_hub.csv").write_text(HENRY_HUB_CSV, encoding="utf-8")
-    return raw / "date_range.dsv", raw / "wti.csv", raw / "henry_hub.csv"
+    return SAMPLE_WELLS, raw / "date_range.dsv", raw / "wti.csv", raw / "henry_hub.csv"
 
 
 @pytest.fixture
@@ -64,7 +66,9 @@ def run(tmp_path, raw_files):
 
 def test_writes_every_processed_table(run):
     out, _ = run
-    assert sorted(p.name for p in out.iterdir()) == ["prices.csv", "production.parquet", "vintage.json"]
+    assert sorted(p.name for p in out.iterdir()) == [
+        "leases.parquet", "prices.csv", "production.parquet", "vintage.json"
+    ]
 
 
 def test_production_matches_the_sample(run):
@@ -72,6 +76,42 @@ def test_production_matches_the_sample(run):
     pd.testing.assert_frame_equal(
         pd.read_parquet(out / "production.parquet"), pd.read_parquet(SAMPLE / "production.parquet")
     )
+
+
+def test_leases_match_the_sample(run):
+    out, _ = run
+    expected = pd.read_parquet(SAMPLE / "leases.parquet").sort_values("lease_key").reset_index(drop=True)
+    pd.testing.assert_frame_equal(pd.read_parquet(out / "leases.parquet"), expected)
+
+
+@pytest.fixture
+def duplicated_row(tmp_path):
+    """The raw sample with its last row of a producing lease repeated."""
+    lines = SAMPLE_LEASE_CYCLE.read_text().splitlines(keepends=True)
+    header = lines[0].rstrip("\n").split("}")
+    producing = set(pd.read_parquet(SAMPLE / "leases.parquet")["lease_number"])
+    row = next(
+        line for line in reversed(lines[1:])
+        if line.split("}")[header.index("LEASE_NO")] in producing
+        and line.split("}")[header.index("CYCLE_YEAR_MONTH")] >= "201501"
+    )
+    path = tmp_path / "lease_cycle_duplicated.dsv"
+    path.write_text("".join([*lines, row]))
+    return path
+
+
+def test_bad_run_fails_the_data_quality_checks(duplicated_row, raw_files, tmp_path):
+    with pytest.raises(DataQualityError, match="1 data-quality problem"):
+        run_pipeline(duplicated_row, *raw_files, output_dir=tmp_path / "processed")
+
+
+def test_command_line_exits_with_the_problems(duplicated_row, raw_files, tmp_path):
+    wells, date_range, wti, henry_hub = map(str, raw_files)
+    with pytest.raises(SystemExit, match="1 data-quality problem"):
+        main([
+            "--lease-cycle", str(duplicated_row), "--wells", wells, "--date-range", date_range,
+            "--wti", wti, "--henry-hub", henry_hub, "--output-dir", str(tmp_path / "processed"),
+        ])
 
 
 def test_is_complete_comes_from_the_cut_off(run):
@@ -141,15 +181,18 @@ def test_command_line(tmp_path, raw_files, capsys):
     out = tmp_path / "processed"
     main([
         "--lease-cycle", str(SAMPLE_LEASE_CYCLE),
-        "--date-range", str(raw_files[0]),
-        "--wti", str(raw_files[1]),
-        "--henry-hub", str(raw_files[2]),
+        "--wells", str(raw_files[0]),
+        "--date-range", str(raw_files[1]),
+        "--wti", str(raw_files[2]),
+        "--henry-hub", str(raw_files[3]),
         "--output-dir", str(out),
         "--rrc-download-date", "2026-11-10",
     ])
     assert json.loads((out / "vintage.json").read_text())["rrc_download_date"] == "2026-11-10"
     printed = capsys.readouterr().out
     assert "19,208 rows for 190 leases, complete through 2026-07" in printed
+    assert "    190 leases" in printed
+    assert "    all passed" in printed
 
 
 def test_command_line_rejects_a_bad_date(tmp_path):
