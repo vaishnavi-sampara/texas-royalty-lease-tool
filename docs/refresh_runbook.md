@@ -3,6 +3,9 @@
 How to update the processed tables with a new RRC dump. RRC publishes a new Production Data
 Query dump on the last Saturday of each month.
 
+**Check with the team before you refresh.** As of December 16, 2026, the project stays on the
+November 10, 2026 snapshot until the methodology milestone, so that everyone's results match.
+
 You need about 20 GB of free disk space: the zip is about 4 GB and the unzipped files about 14 GB.
 
 ## 1. Keep the current results
