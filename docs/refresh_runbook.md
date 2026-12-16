@@ -28,8 +28,12 @@ Copy `GP_DISTRICT_DATA_TABLE.dsv` from the dump to `data/reference/`, then run:
 
     git diff data/reference
 
-No output means nothing changed. If a district code or name changed, stop and tell the team,
-because lease keys start with the district.
+If it shows no changed lines, the table is the same. On Windows, Git may print a warning about
+line endings (LF and CRLF) and list the file as modified. That is harmless; `git checkout data/reference`
+clears it.
+
+If a district code or name changed, stop and tell the team, because lease keys start with the
+district.
 
 ## 4. Download the prices
 On each EIA page, use the chart's own menu: **Download**, then **Download Data**. It gives a CSV.
