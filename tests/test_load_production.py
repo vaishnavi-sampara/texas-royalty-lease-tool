@@ -1,5 +1,6 @@
 """Tests for pipeline/load_production.py, using the sample data in data/sample/."""
 
+import csv
 import json
 from pathlib import Path
 
@@ -8,10 +9,8 @@ import pytest
 
 from pipeline.load_production import (
     DATA_CONTRACT_COLUMNS,
-    VOLUME_COLUMNS,
     cut_off_month,
     load_production,
-    read_chunks,
     save_production,
 )
 
@@ -71,13 +70,14 @@ def test_months_and_is_complete():
 
 
 def test_never_producing_leases_dropped():
-    raw = pd.concat(read_chunks(SAMPLE_RAW))
+    raw = pd.read_csv(SAMPLE_RAW, sep="}", quoting=csv.QUOTE_NONE, dtype={"LEASE_NO": str})
+    volumes = ["LEASE_OIL_PROD_VOL", "LEASE_COND_PROD_VOL", "LEASE_GAS_PROD_VOL", "LEASE_CSGD_PROD_VOL"]
     raw_keys = "08-" + raw["LEASE_NO"] + "-" + raw["OIL_GAS_CODE"]
     dropped = set(raw_keys) - set(load_sample()["lease_key"])
 
     assert raw_keys.nunique() == SAMPLE_INFO["leases_chosen"]
     assert len(dropped) == SAMPLE_INFO["leases_never_producing"]
-    assert (raw.loc[raw_keys.isin(dropped), VOLUME_COLUMNS] == 0).all().all()
+    assert (raw.loc[raw_keys.isin(dropped), volumes] == 0).all().all()
 
 
 def test_is_complete_defaults_to_the_cut_off():

@@ -3,7 +3,8 @@
 Output: data/processed/leases.parquet, in the format from docs/data_contracts.md.
 
 How each column is filled:
-- lease_key: DISTRICT_NAME + "-" + LEASE_NO + "-" + OIL_GAS_CODE (rule 1),
+- district: the shared rule in pipeline/rrc_files.py.
+- lease_key: district + "-" + LEASE_NO + "-" + OIL_GAS_CODE (rule 1),
   the same key as load_production and load_well_counts. LEASE_NO keeps any
   leading zeros, as in the raw file.
 - lease_name, operator_name, field_name: taken from the lease's most recent
@@ -28,9 +29,7 @@ import duckdb
 import pandas as pd
 
 from pipeline.load_well_counts import load_well_counts
-
-DISTRICT = "08"
-START_MONTH = "201501"
+from pipeline.rrc_files import DISTRICT, START_MONTH, dsv_with_district_sql
 
 LEASES_COLUMNS = [
     "lease_key",
@@ -49,12 +48,6 @@ DEFAULT_WELL_PATH = Path("data/raw/OG_WELL_COMPLETION_DATA_TABLE.dsv")
 DEFAULT_OUTPUT_PATH = Path("data/processed/leases.parquet")
 
 
-def _dsv(path: str | Path) -> str:
-    """DuckDB expression that reads a raw '}'-delimited RRC file as text."""
-    safe = str(path).replace("\\", "/")
-    return f"read_csv('{safe}', delim='}}', header=true, all_varchar=true, quote='')"
-
-
 def leases_sql(lease_cycle_path: str | Path, well_path: str | Path) -> str:
     """SQL for the leases table. Expects a registered table `well_counts`
     (lease_key, wells) and the parameters [district, start_month, district]."""
@@ -67,9 +60,9 @@ def leases_sql(lease_cycle_path: str | Path, well_path: str | Path) -> str:
                   + coalesce(try_cast(LEASE_COND_PROD_VOL AS DOUBLE), 0)
                   + coalesce(try_cast(LEASE_GAS_PROD_VOL  AS DOUBLE), 0)
                   + coalesce(try_cast(LEASE_CSGD_PROD_VOL AS DOUBLE), 0) AS total_volume
-            FROM {_dsv(lease_cycle_path)}
-            WHERE trim(DISTRICT_NAME) = ?
-              AND CYCLE_YEAR_MONTH >= ?
+            FROM {dsv_with_district_sql(lease_cycle_path)}
+            WHERE DISTRICT_NAME = ?
+              AND CAST(CYCLE_YEAR_MONTH AS INTEGER) >= ?
         ),
 
         -- Rule 3: keep leases with any production from the start month on
@@ -101,8 +94,8 @@ def leases_sql(lease_cycle_path: str | Path, well_path: str | Path) -> str:
                 COUNTY_NAME AS county,
                 -- Distinct API numbers, so a recompleted well counts once
                 count(DISTINCT API_COUNTY_CODE || API_UNIQUE_NO) AS n
-            FROM {_dsv(well_path)}
-            WHERE trim(DISTRICT_NAME) = ?
+            FROM {dsv_with_district_sql(well_path)}
+            WHERE DISTRICT_NAME = ?
               AND nullif(trim(COUNTY_NAME), '') IS NOT NULL
             GROUP BY 1, 2
         ),
@@ -134,7 +127,7 @@ def build_leases(
     lease_cycle_path: str | Path = DEFAULT_LEASE_CYCLE_PATH,
     well_path: str | Path = DEFAULT_WELL_PATH,
     district: str = DISTRICT,
-    start_month: str = START_MONTH,
+    start_month: int = START_MONTH,
 ) -> pd.DataFrame:
     """Return the leases table, one row per lease, sorted by lease_key."""
     well_counts = load_well_counts(well_path, district)

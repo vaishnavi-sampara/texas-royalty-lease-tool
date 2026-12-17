@@ -3,9 +3,8 @@
 The raw file is about 13 GB and '}'-delimited. DuckDB reads it in one query.
 Output: data/processed/production.parquet, in the format from docs/data_contracts.md.
 
-DISTRICT_NO in the dump is an internal code, not the district. District 08 is
-DISTRICT_NAME '08', which is DISTRICT_NO '10' (code '08' is District 7B).
-Rows with a blank DISTRICT_NAME are matched on DISTRICT_NO '10' instead.
+The district follows the shared rule in pipeline/rrc_files.py: DISTRICT_NAME, or
+looked up from DISTRICT_NO where the name is blank.
 
 is_complete comes from the latest-complete-month cut-off
 (pipeline/latest_complete_month.py), run on the loaded table, unless a month
@@ -16,19 +15,14 @@ Usage from the command line:
 """
 
 import argparse
-import csv
 import datetime as dt
 from pathlib import Path
 
 import duckdb
 import pandas as pd
 
-from pipeline.latest_complete_month import latest_complete_month as find_latest_complete_month
-
-DISTRICT = "08"
-DISTRICT_NO = "10"
-START_MONTH = 201501
-CHUNK_SIZE = 1_000_000
+from pipeline.latest_complete_month import cut_off_month
+from pipeline.rrc_files import DISTRICT, START_MONTH, dsv_with_district_sql
 
 DATA_CONTRACT_COLUMNS = [
     "lease_key",
@@ -39,31 +33,13 @@ DATA_CONTRACT_COLUMNS = [
     "gas_mcf",
     "is_complete",
 ]
-TEXT_COLUMNS = ["DISTRICT_NO", "DISTRICT_NAME", "LEASE_NO", "OIL_GAS_CODE", "CYCLE_YEAR_MONTH"]
-VOLUME_COLUMNS = ["LEASE_OIL_PROD_VOL", "LEASE_COND_PROD_VOL", "LEASE_GAS_PROD_VOL", "LEASE_CSGD_PROD_VOL"]
 
 DEFAULT_INPUT_PATH = Path("data/raw/OG_LEASE_CYCLE_DATA_TABLE.dsv")
 DEFAULT_OUTPUT_PATH = Path("data/processed/production.parquet")
 
 
-def read_chunks(dsv_path: Path, chunk_size: int = CHUNK_SIZE):
-    """Read the raw file in chunks, keeping only the columns we need."""
-    # IDs are read as text to keep leading zeros.
-    # QUOTE_NONE because some lease names contain quotes.
-    return pd.read_csv(
-        dsv_path,
-        sep="}",
-        usecols=TEXT_COLUMNS + VOLUME_COLUMNS,
-        dtype={col: str for col in TEXT_COLUMNS},
-        quoting=csv.QUOTE_NONE,
-        chunksize=chunk_size,
-    )
-
-
 # District 08 rows in the data contract format, without is_complete, which is set
 # in load_production once the cut-off is known.
-# IDs are read as text to keep leading zeros.
-# quote='' because some lease names contain quotes.
 PRODUCTION_SQL = """
 WITH district_rows AS (
     SELECT
@@ -73,9 +49,8 @@ WITH district_rows AS (
         strptime(CYCLE_YEAR_MONTH, '%Y%m')::TIMESTAMP AS year_month,
         CAST(LEASE_OIL_PROD_VOL AS DOUBLE) + CAST(LEASE_COND_PROD_VOL AS DOUBLE) AS oil_bbl,
         CAST(LEASE_GAS_PROD_VOL AS DOUBLE) + CAST(LEASE_CSGD_PROD_VOL AS DOUBLE) AS gas_mcf
-    FROM read_csv($path, delim='}', header=true, quote='', escape='', all_varchar=true)
-    WHERE (trim(coalesce(DISTRICT_NAME, '')) = $district
-           OR (trim(coalesce(DISTRICT_NAME, '')) = '' AND DISTRICT_NO = $district_no))
+    FROM {lease_cycle}
+    WHERE DISTRICT_NAME = $district
       AND CAST(CYCLE_YEAR_MONTH AS INTEGER) >= $start_month
 )
 SELECT *
@@ -84,16 +59,6 @@ FROM district_rows
 WHERE lease_key IN (SELECT lease_key FROM district_rows WHERE oil_bbl > 0 OR gas_mcf > 0)
 ORDER BY lease_key, year_month
 """
-
-
-def cut_off_month(df: pd.DataFrame) -> dt.date:
-    """Latest complete month of a production table, from the cut-off SQL."""
-    con = duckdb.connect()
-    try:
-        con.register("production", df)
-        return find_latest_complete_month(con, table="production")
-    finally:
-        con.close()
 
 
 def load_production(
@@ -108,10 +73,8 @@ def load_production(
     """
     con = duckdb.connect()
     try:
-        df = con.execute(PRODUCTION_SQL, {
-            "path": Path(dsv_path).as_posix(),
+        df = con.execute(PRODUCTION_SQL.format(lease_cycle=dsv_with_district_sql(dsv_path)), {
             "district": DISTRICT,
-            "district_no": DISTRICT_NO,
             "start_month": start_month,
         }).df()
     finally:

@@ -29,6 +29,7 @@ import pandas as pd
 
 from pipeline import build_leases, load_prices, load_production
 from pipeline.data_quality_checks import DataQualityError, run_all_checks
+from pipeline.rrc_files import dsv_sql
 
 DEFAULT_DATE_RANGE_PATH = Path("data/raw/GP_DATE_RANGE_CYCLE_DATA_TABLE.dsv")
 DEFAULT_OUTPUT_DIR = Path("data/processed")
@@ -37,12 +38,10 @@ VINTAGE_FILE = "vintage.json"
 
 def read_extract_dates(date_range_path: str | Path) -> dict:
     """Read the oil and gas extract dates (e.g. '20-OCT-26') from the RRC date range table."""
-    safe = str(date_range_path).replace("\\", "/")
     con = duckdb.connect()
     try:
         rows = con.execute(
-            f"SELECT OIL_EXTRACT_DATE, GAS_EXTRACT_DATE "
-            f"FROM read_csv('{safe}', delim='}}', header=true, all_varchar=true, quote='')"
+            f"SELECT OIL_EXTRACT_DATE, GAS_EXTRACT_DATE FROM {dsv_sql(date_range_path)}"
         ).fetchall()
     finally:
         con.close()
