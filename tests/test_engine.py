@@ -188,3 +188,38 @@ def test_worked_example_2_gas_weighted_mature_lease() -> None:
     assert res_pv15.loc["low", "npv"] == pytest.approx(53650.0, abs=1.0)
     assert res_pv15.loc["base", "npv"] == pytest.approx(61494.0, abs=1.0)
     assert res_pv15.loc["high", "npv"] == pytest.approx(73097.0, abs=1.0)
+
+def test_gas_differential_lowers_value() -> None:
+    """A negative gas differential (e.g., Waha below Henry Hub) lowers CF and NPV."""
+    oil = _exp_decline(50.0, 0.015, months=120)
+    gas = _exp_decline(150000.0, 0.015, months=120)
+
+    # 1. Direct cash flow check: $2.91 Henry Hub with -$1.50 differential == $1.41 realized gas
+    cf_baseline = calculate_monthly_royalty(oil, gas, 67.96, 2.91, royalty_decimal=0.005)
+    cf_waha = calculate_monthly_royalty(
+        oil, gas, 67.96, 2.91, royalty_decimal=0.005, gas_differential=-1.50
+    )
+    cf_equiv = calculate_monthly_royalty(oil, gas, 67.96, 1.41, royalty_decimal=0.005)
+
+    assert np.all(cf_waha < cf_baseline)
+    assert np.allclose(cf_waha, cf_equiv)
+
+    # 2. Scenario evaluation check: NPV drops across Low / Base / High
+    base_res = evaluate_scenarios(oil, gas, royalty_decimal=0.005, scenarios=TASK3_SCENARIOS).set_index("scenario")
+    waha_res = evaluate_scenarios(
+        oil, gas, royalty_decimal=0.005, scenarios=TASK3_SCENARIOS, gas_differential=-1.50
+    ).set_index("scenario")
+
+    for scen in ("low", "base", "high"):
+        assert waha_res.loc[scen, "npv"] < base_res.loc[scen, "npv"]
+        assert waha_res.loc[scen, "undiscounted_total"] < base_res.loc[scen, "undiscounted_total"]
+
+    # 3. Realized price floors at $0 when discount exceeds benchmark price
+    cf_floored = calculate_monthly_royalty(
+        [0.0], [1000.0], 67.96, 2.91, royalty_decimal=0.005, gas_differential=-5.00
+    )
+    assert cf_floored[0] == pytest.approx(0.0)
+
+    # 4. Non-finite differential is rejected
+    with pytest.raises(ValueError, match="gas_differential"):
+        calculate_monthly_royalty([100.0], [100.0], 67.96, 2.91, royalty_decimal=0.005, gas_differential=float("nan"))

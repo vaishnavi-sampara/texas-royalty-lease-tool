@@ -3,8 +3,18 @@
 Implements:
 - Historical EIA price scenario calculation (trailing 10-year P25 / P50 / P75)
 - Flat or custom monthly commodity price paths with input validation
-- Monthly net royalty cash flows with post-production deductions and TX severance taxes
+- Monthly net royalty cash flows with basis differentials, deductions, and TX severance taxes
 - Net Present Value (NPV) at an adjustable annual discount rate (default 10% / PV10)
+
+Methodology assumptions:
+- Benchmark pricing: Oil is priced against EIA WTI ($/bbl) and gas against EIA
+  Henry Hub ($/MMBtu).
+- Basis differentials: Optional `oil_differential` ($/bbl) and `gas_differential`
+  ($/MMBtu) default to 0.0 and are added to benchmark prices before revenue is
+  calculated (use negative values for regional discounts, e.g., -1.50 $/MMBtu
+  for Permian Waha gas trading below Henry Hub). Realized prices are floored at $0.
+- Gas unit conversion: RRC reports gas in Mcf while Henry Hub is priced per MMBtu;
+  this engine assumes 1 Mcf ≈ 1.0 MMBtu.
 """
 
 from __future__ import annotations
@@ -141,9 +151,13 @@ def calculate_monthly_royalty(
     gas_deduction_pct: float = 0.0,
     oil_severance_tax: float = TX_OIL_SEVERANCE_TAX,
     gas_severance_tax: float = TX_GAS_SEVERANCE_TAX,
+    oil_differential: float = 0.0,
+    gas_differential: float = 0.0,
 ) -> np.ndarray:
-    """Calculate monthly net royalty cash flows after deductions and TX severance taxes.
+    """Calculate monthly net royalty cash flows after differentials, deductions, and TX taxes.
 
+    Differentials ($/bbl for oil, $/MMBtu for gas) are added to benchmark prices before
+    revenue is calculated (negative values represent discounts, floored at $0).
     Assumes 1 Mcf ≈ 1.0 MMBtu for gas pricing.
     """
     oil = _to_non_negative_array(oil_bbl, "oil_bbl")
@@ -157,10 +171,19 @@ def calculate_monthly_royalty(
     oil_tax = _validate_rate(oil_severance_tax, "oil_severance_tax", allow_zero=True, allow_one=False)
     gas_tax = _validate_rate(gas_severance_tax, "gas_severance_tax", allow_zero=True, allow_one=False)
 
-    wti_path, hh_path = build_price_path(wti_price, henry_hub_price, months=oil.size)
+    oil_diff = float(oil_differential)
+    gas_diff = float(gas_differential)
+    if not np.isfinite(oil_diff):
+        raise ValueError(f"oil_differential must be a finite number; got {oil_diff}.")
+    if not np.isfinite(gas_diff):
+        raise ValueError(f"gas_differential must be a finite number; got {gas_diff}.")
 
-    gross_oil = oil * wti_path * nri
-    gross_gas = gas * hh_path * nri
+    wti_path, hh_path = build_price_path(wti_price, henry_hub_price, months=oil.size)
+    realized_oil_price = np.maximum(wti_path + oil_diff, 0.0)
+    realized_gas_price = np.maximum(hh_path + gas_diff, 0.0)
+
+    gross_oil = oil * realized_oil_price * nri
+    gross_gas = gas * realized_gas_price * nri
 
     net_oil = gross_oil * (1.0 - oil_ded) * (1.0 - oil_tax)
     net_gas = gross_gas * (1.0 - gas_ded) * (1.0 - gas_tax)
@@ -195,6 +218,8 @@ def evaluate_scenarios(
     discount_rate: float = DEFAULT_DISCOUNT_RATE,
     oil_deduction_pct: float = 0.0,
     gas_deduction_pct: float = 0.0,
+    oil_differential: float = 0.0,
+    gas_differential: float = 0.0,
 ) -> pd.DataFrame:
     """Evaluate a lease production forecast across multiple price scenarios."""
     if not scenarios:
@@ -214,6 +239,8 @@ def evaluate_scenarios(
             royalty_decimal=royalty_decimal,
             oil_deduction_pct=oil_deduction_pct,
             gas_deduction_pct=gas_deduction_pct,
+            oil_differential=oil_differential,
+            gas_differential=gas_differential,
         )
         rows.append(
             {
