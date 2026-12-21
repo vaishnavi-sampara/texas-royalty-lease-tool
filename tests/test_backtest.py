@@ -163,6 +163,33 @@ def test_still_rising_has_no_fit_window():
     assert find_peaks(volumes) == []
     assert choose_fit_window(volumes) is None
 
+# --- missing months in training ---
+
+def test_gap_does_not_create_a_peak():
+    # Filled with zeros, months 10-14 would make a second peak at month 15.
+    volumes = series(decline(1000, 36))
+    volumes.iloc[10:15] = np.nan
+    assert find_peaks(volumes) == [0]
+    window = choose_fit_window(volumes)
+    assert window.start == month(0)
+    assert window.months == 31   # 36 months less the 5 missing ones
+
+
+def test_window_needs_6_reported_months():
+    volumes = series([100, 400, 700] + decline(1000, 8))
+    assert choose_fit_window(volumes).start == month(3)
+    volumes.iloc[[5, 6, 7]] = np.nan   # leaves 5 reported months from the peak
+    assert choose_fit_window(volumes) is None
+
+
+def test_gap_in_training_does_not_change_the_forecast():
+    # On a clean decline, dropping rows must give the same forecast as the full history.
+    oil = decline(1000, 48)
+    full = make_production({"08-00001-O": (oil, [0.0] * 48)})
+    gap = full[~full["year_month"].isin([month(20), month(21), month(35)])]
+    for df in (full, gap):
+        results, _ = run_backtest(df, cut_off=month(47))
+        assert results.iloc[0]["forecast"] == pytest.approx(sum(oil[36:]))
 
 # --- skipping ---
 
@@ -182,6 +209,24 @@ def test_lease_with_no_test_rows_is_skipped():
     results, skips = run_backtest(df, cut_off=month(47))
     assert list(results["lease_key"]) == ["08-00001-O"]
     assert {"lease_key": "08-00002-O", "stream": "both", "reason": "no_test_data"} in skips.to_dict("records")
+
+
+def test_lease_with_a_missing_test_month_is_skipped():
+    df = make_production({"08-00001-O": (decline(1000, 48), [0.0] * 48)})
+    df = df[df["year_month"] != month(40)]
+    results, skips = run_backtest(df, cut_off=month(47))
+    assert results.empty
+    assert skips.to_dict("records") == [
+        {"lease_key": "08-00001-O", "stream": "both", "reason": "missing_test_months"}
+    ]
+
+
+def test_reported_zero_in_the_test_window_is_still_scored():
+    oil = decline(1000, 48)
+    oil[40] = 0.0
+    df = make_production({"08-00001-O": (oil, [0.0] * 48)})
+    results, _ = run_backtest(df, cut_off=month(47))
+    assert results.iloc[0]["actual"] == pytest.approx(sum(oil[36:]))
 
 
 def test_oil_only_lease_skips_gas():

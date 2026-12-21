@@ -16,12 +16,15 @@ Rules used here:
   APE = |F - A| / A and bias = (F - A) / A. Results are the median APE
   (MdAPE) and the median and mean bias. Leases with A = 0 are counted but
   not scored.
-- Months with no row in the production table count as zero.
+- Months with no row in the production table are unknown, not zero. They are
+  left out of peak detection and fitting, and a lease with any missing month
+  in the test window is not scored.
 - Leases and streams that can't be scored are logged with a reason:
   too_short (under 24 months of history), no_test_data (no rows in the test
-  months), too_little_production (under 6 producing months), inactive (no
-  production in the last 12 training months) or peak_too_recent (no fit
-  window of 6 months).
+  months), missing_test_months (some test months have no row),
+  too_little_production (under 6 producing months), inactive (no production
+  reported in the last 12 training months) or peak_too_recent (no fit window
+  with 6 reported months).
 
 The thresholds are the constants below. exponential_forecast() is a stand-in
 until the Arps fit is ready; another forecast can be passed to run_backtest().
@@ -63,8 +66,8 @@ RESULT_COLUMNS = [
 ]
 SKIP_COLUMNS = ["lease_key", "stream", "reason"]
 
-# Takes the fit-window volumes (indexed by month) and the number of months to
-# forecast; returns that many monthly volumes.
+# Takes the fit-window volumes (indexed by month, NaN where a month is missing)
+# and the number of months to forecast; returns that many monthly volumes.
 ForecastFn = Callable[[pd.Series, int], np.ndarray]
 
 
@@ -72,7 +75,7 @@ ForecastFn = Callable[[pd.Series, int], np.ndarray]
 class FitWindow:
     start: pd.Timestamp
     end: pd.Timestamp
-    months: int
+    months: int               # reported months in the window; missing months aren't counted
     used_overall_peak: bool   # True if the last significant peak left too short a window
 
 
@@ -120,20 +123,22 @@ def month_index(start: pd.Timestamp, n_months: int) -> pd.DatetimeIndex:
 def monthly_volumes(
     rows: pd.DataFrame, column: str, start: pd.Timestamp, end: pd.Timestamp
 ) -> pd.Series:
-    """One lease's volumes for every month from start to end, with missing months as 0."""
+    """One lease's volumes for every month from start to end, with missing months as NaN."""
     first = month_number(start.to_datetime64())
     n_months = int(month_number(end.to_datetime64()) - first) + 1
     offsets = month_number(rows["year_month"].to_numpy()) - first
     values = rows[column].fillna(0.0).to_numpy(dtype=float)
     keep = (offsets >= 0) & (offsets < n_months)
-    volumes = np.zeros(n_months)
+    volumes = np.full(n_months, np.nan)
+    volumes[offsets[keep]] = 0.0
     np.add.at(volumes, offsets[keep], values[keep])
     return pd.Series(volumes, index=month_index(start, n_months))
 
 
 def smooth(volumes: pd.Series, smoothing_months: int = SMOOTHING_MONTHS) -> np.ndarray:
-    """Centered rolling mean, so peaks stay in the month they happened."""
-    return volumes.rolling(smoothing_months, center=True, min_periods=1).mean().to_numpy()
+    """Centered rolling mean of the reported months. Missing months stay NaN."""
+    smoothed = volumes.rolling(smoothing_months, center=True, min_periods=1).mean()
+    return smoothed.where(volumes.notna()).to_numpy()
 
 
 def find_peaks(
@@ -145,15 +150,16 @@ def find_peaks(
 
     A zero is put before the series so that a lease whose first month is its
     highest still has a peak there. The last month can't be a peak, since a
-    series that is still rising hasn't peaked yet.
+    series that is still rising hasn't peaked yet. Missing months are skipped.
     """
     smoothed = smooth(volumes, smoothing_months)
-    top = smoothed.max() if len(smoothed) else 0.0
+    reported = np.flatnonzero(~np.isnan(smoothed))
+    top = smoothed[reported].max() if len(reported) else 0.0
     if top <= 0:
         return []
-    padded = np.concatenate([[0.0], smoothed])
+    padded = np.concatenate([[0.0], smoothed[reported]])
     peaks, _ = signal.find_peaks(padded, prominence=prominence * top)
-    return [int(p) - 1 for p in peaks]
+    return [int(reported[p - 1]) for p in peaks]
 
 
 def choose_fit_window(
@@ -167,31 +173,39 @@ def choose_fit_window(
 
     `volumes` is one stream's training series, indexed by month. Falls back to
     the overall peak if the last significant peak leaves fewer than
-    `min_fit_months` months, and returns None if the overall peak does too.
+    `min_fit_months` reported months, and returns None if the overall peak does too.
     Keeps at most the last `max_fit_months` months.
     """
+    values = volumes.to_numpy()
+    reported = ~np.isnan(values)
+    if not reported.any():
+        return None
+    months_left = np.cumsum(reported[::-1])[::-1]   # reported months from each month to the end
     smoothed = smooth(volumes, smoothing_months)
     peaks = find_peaks(volumes, smoothing_months)
-    significant = [p for p in peaks if smoothed[p] >= peak_fraction * smoothed.max()]
+    significant = [p for p in peaks if smoothed[p] >= peak_fraction * np.nanmax(smoothed)]
     n = len(volumes)
 
-    if significant and n - significant[-1] >= min_fit_months:
+    if significant and months_left[significant[-1]] >= min_fit_months:
         start, used_overall_peak = significant[-1], False
     else:
-        start, used_overall_peak = int(np.argmax(smoothed)), True
-        if n - start < min_fit_months:
+        start, used_overall_peak = int(np.nanargmax(smoothed)), True
+        if months_left[start] < min_fit_months:
             return None
 
     # The smoothed peak can sit a month off the real one; start at the highest
     # raw month within the smoothing window around it.
     half = smoothing_months // 2
-    lo, hi = max(start - half, 0), min(start + half + 1, n - min_fit_months + 1)
-    start = lo + int(np.argmax(volumes.to_numpy()[lo:hi]))
+    nearby = range(max(start - half, 0), min(start + half + 1, n))
+    candidates = [i for i in nearby if reported[i] and months_left[i] >= min_fit_months]
+    start = max(candidates, key=lambda i: values[i])
     start = max(start, n - max_fit_months)
+    if months_left[start] < min_fit_months:
+        return None
     return FitWindow(
         start=volumes.index[start],
         end=volumes.index[-1],
-        months=n - start,
+        months=int(months_left[start]),
         used_overall_peak=used_overall_peak,
     )
 
@@ -201,13 +215,14 @@ def exponential_forecast(fit_volumes: pd.Series, months: int = TEST_MONTHS) -> n
 
     Fits a straight line to log(volume) over the non-zero months of the fit
     window (an exponential decline) and extends it `months` months past the
-    window. Growth is not extrapolated: a rising trend is held flat.
+    window. Missing months are left out of the fit. Growth is not extrapolated:
+    a rising trend is held flat.
     """
     q = fit_volumes.to_numpy(dtype=float)
     t = np.arange(len(q))
     producing = q > 0
     if producing.sum() < 2:
-        return np.full(months, q.mean())
+        return np.full(months, np.nanmean(q))
     slope, intercept = np.polyfit(t[producing], np.log(q[producing]), 1)
     slope = min(slope, 0.0)
     future = np.arange(len(q), len(q) + months)
@@ -225,6 +240,8 @@ def backtest_lease(
     """Backtest one lease. Returns (result rows, skip rows), one per stream at most."""
     if test.empty:
         return [], [{"lease_key": lease_key, "stream": "both", "reason": "no_test_data"}]
+    if test["year_month"].nunique() < test_months:
+        return [], [{"lease_key": lease_key, "stream": "both", "reason": "missing_test_months"}]
 
     test_start = holdout_start(cut_off, test_months)
     train_end = test_start - pd.DateOffset(months=1)
@@ -242,7 +259,7 @@ def backtest_lease(
         if (history > 0).sum() < MIN_PRODUCING_MONTHS:
             skips.append({"lease_key": lease_key, "stream": stream, "reason": "too_little_production"})
             continue
-        if (history.iloc[-INACTIVE_MONTHS:] <= 0).all():
+        if not (history.iloc[-INACTIVE_MONTHS:] > 0).any():
             skips.append({"lease_key": lease_key, "stream": stream, "reason": "inactive"})
             continue
         window = choose_fit_window(history)
