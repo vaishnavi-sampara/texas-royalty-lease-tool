@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from forecasting import arps_fits
+from forecasting import arps_fits, backtest
 from forecasting.arps_fits import (
     arps_rate,
     fit_exponential,
@@ -104,9 +104,24 @@ def test_fit_is_close_on_noisy_production():
 
 
 def test_fit_allows_for_missing_months():
-    kept = np.delete(T, [5, 6, 7, 30])
-    fit = fit_hyperbolic(kept, arps_rate(kept, 5000, 0.1, 0.8), B_BOUNDS)
-    assert (fit.di, fit.b) == pytest.approx((0.1, 0.8), rel=1e-3)
+    volume = arps_rate(T, 5000, 0.1, 0.8)
+    missing = [5, 6, 7, 30]
+    kept = np.delete(T, missing)
+    blank = volume.copy()
+    blank[missing] = np.nan
+    for t, v in ((kept, volume[kept]), (T, blank)):
+        fit = fit_hyperbolic(t, v, B_BOUNDS)
+        assert (fit.di, fit.b) == pytest.approx((0.1, 0.8), rel=1e-3)
+        assert fit.n_months == 56
+        assert fit.quality.r_squared == pytest.approx(1)
+
+
+def test_a_zero_month_counts_but_a_missing_month_does_not():
+    volume = arps_rate(T, 5000, 0.05, 0)
+    zero, missing = volume.copy(), volume.copy()
+    zero[1], missing[1] = 0, np.nan
+    assert fit_exponential(T, missing).qi == pytest.approx(5000, rel=1e-4)
+    assert fit_exponential(T, zero).qi < 4900
 
 
 def test_fit_does_not_depend_on_the_size_of_the_lease():
@@ -137,10 +152,12 @@ def test_fitted_rate_uses_the_terminal_decline():
 # --- Fits that can't be made ---
 
 @pytest.mark.parametrize("t, volume, reason", [
-    ([0, 1], [10, 9], "Only 2 months"),
-    ([], [], "Only 0 months"),
+    ([0, 1], [10, 9], "Only 2 reported months"),
+    ([], [], "Only 0 reported months"),
+    (range(6), [9, 8] + [np.nan] * 4, "Only 2 reported months"),
     (range(6), [0] * 6, "No production"),
-    (range(6), [9, 8, np.nan, 6, 5, 4], "no volume"),
+    (range(6), [9, 8, np.inf, 6, 5, 4], "not a number"),
+    ([0, 1, np.nan, 3, 4, 5], [9, 8, 7, 6, 5, 4], "no date"),
     (range(6), [9, 8, -1, 6, 5, 4], "negative"),
     ([0, 1, 1, 2, 3, 4], [9, 8, 7, 6, 5, 4], "more than once"),
 ])
@@ -194,23 +211,59 @@ def test_fit_quality_with_nothing_to_compare_against():
         fit_quality([], [])
 
 
-# --- Sample leases ---
+# --- Sample leases, over the months chosen by choose_fit_window ---
 
-def test_every_sample_lease_gives_a_fit_or_a_reason():
+@pytest.fixture(scope="module")
+def sample_windows():
+    """The months to fit for every sample lease and stream that has a fit window."""
     df = pd.read_parquet("data/sample/production.parquet")
     df = df[df["is_complete"]]
+    windows = {}
+    for key, lease in df.groupby("lease_key"):
+        start, end = lease["year_month"].min(), lease["year_month"].max()
+        for stream, column in backtest.STREAMS.items():
+            volumes = backtest.monthly_volumes(lease, column, start, end)
+            window = backtest.choose_fit_window(volumes)
+            if window is not None:
+                windows[key, stream] = volumes[window.start:]
+    return windows
+
+
+def test_every_sample_window_gives_a_fit_or_a_reason(sample_windows):
     fitted = 0
-    for _, lease in df.groupby("lease_key"):
-        t = months_since_start(lease["year_month"])
-        volume = lease["oil_bbl" if lease["oil_gas_code"].iloc[0] == "O" else "gas_mcf"].to_numpy()
-        exponential = fit_exponential(t, volume)
-        hyperbolic = fit_hyperbolic(t, volume, B_BOUNDS, TERMINAL)
-        assert exponential.ok == hyperbolic.ok
-        if not hyperbolic.ok:
-            assert hyperbolic.reason
+    for volumes in sample_windows.values():
+        t = months_since_start(volumes.index)
+        exponential = fit_exponential(t, volumes)
+        hyperbolic = fit_hyperbolic(t, volumes, B_BOUNDS, TERMINAL)
+        if volumes.max() == 0:  # shut in for the whole window
+            assert "No production" in exponential.reason and "No production" in hyperbolic.reason
             continue
         fitted += 1
+        assert exponential.ok and hyperbolic.ok
+        assert B_BOUNDS[0] <= hyperbolic.b <= B_BOUNDS[1]
         assert np.isfinite(hyperbolic.rate(np.arange(600))).all()
         # With b = 0 allowed, the exponential curve is one of the choices.
         assert hyperbolic.quality.rmse <= exponential.quality.rmse * (1 + 1e-6)
-    assert fitted > 150
+    assert fitted > 200
+
+
+def test_fits_work_as_a_backtest_forecast():
+    df = pd.read_parquet("data/sample/production.parquet")
+    lease = df[df["lease_key"] == df["lease_key"].iloc[0]]
+
+    def forecast(volumes, months):
+        fit = fit_hyperbolic(months_since_start(volumes.index), volumes, B_BOUNDS, TERMINAL)
+        return fit.rate(np.arange(len(volumes), len(volumes) + months))
+
+    results, _ = backtest.run_backtest(lease, forecast=forecast)
+    assert len(results) and np.isfinite(results["forecast"]).all()
+
+
+def test_solver_does_not_get_stuck_on_a_worse_curve():
+    # With a single starting point, this lease's full history got a worse fit than the exponential.
+    df = pd.read_parquet("data/sample/production.parquet")
+    lease = df[(df["lease_key"] == "08-36874-O") & df["is_complete"]]
+    t = months_since_start(lease["year_month"])
+    hyperbolic = fit_hyperbolic(t, lease["oil_bbl"], B_BOUNDS, TERMINAL)
+    exponential = fit_exponential(t, lease["oil_bbl"])
+    assert hyperbolic.quality.rmse <= exponential.quality.rmse * (1 + 1e-6)

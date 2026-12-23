@@ -10,6 +10,7 @@ Fits a decline curve to one lease's monthly production:
 Units and definitions:
 - t is months since the first month of the fitting window (0, 1, 2, ...).
   Use months_since_start so that missing months keep their place.
+- A month with volume NaN is missing: it is left out of the fit. A zero is a real zero.
 - qi is the fitted volume at t = 0, in the same unit as the input (bbl or mcf per month).
 - di and the terminal decline are nominal monthly rates. Use
   monthly_nominal_decline to convert an annual percentage.
@@ -17,8 +18,8 @@ Units and definitions:
 The limits on b and the terminal decline have no defaults: the caller chooses them.
 
 A fit that can't be made doesn't raise an error. It comes back with ok = False and
-a reason. Choosing the months to fit and judging whether a fit is good enough to
-use are not done here.
+a reason. The months to fit are chosen in forecasting/backtest.py (choose_fit_window).
+Judging whether a fit is good enough to use is not done here.
 """
 
 from __future__ import annotations
@@ -59,7 +60,7 @@ class ArpsFit:
 
     method: str                            # "exponential" or "hyperbolic"
     ok: bool
-    n_months: int
+    n_months: int                          # months used, without missing ones
     reason: str = ""
     qi: float | None = None
     di: float | None = None
@@ -154,6 +155,8 @@ def _fit(method, t, volume, b_bounds, terminal_decline) -> ArpsFit:
     volume = np.asarray(volume, dtype=float)
     if t.ndim != 1 or t.shape != volume.shape:
         raise ValueError("t and volume must be lists of the same length")
+    reported = ~np.isnan(volume)
+    t, volume = t[reported], volume[reported]
 
     b_is_free = b_bounds[0] < b_bounds[1]
     problem = _find_problem(t, volume, n_parameters=3 if b_is_free else 2)
@@ -218,13 +221,13 @@ def _fit(method, t, volume, b_bounds, terminal_decline) -> ArpsFit:
 def _find_problem(t, volume, n_parameters) -> str:
     """Why these months can't be fitted, or an empty string."""
     if not (np.isfinite(t).all() and np.isfinite(volume).all()):
-        return "Some months have no date or no volume"
+        return "Some months have no date, or a volume that is not a number"
     if (volume < 0).any():
         return "Some volumes are negative"
     if len(np.unique(t)) != len(t):
         return "Some months appear more than once"
     if len(t) <= n_parameters:
-        return f"Only {len(t)} months of data; this curve needs at least {n_parameters + 1}"
+        return f"Only {len(t)} reported months; this curve needs at least {n_parameters + 1}"
     if not (volume > 0).any():
         return "No production in these months"
     return ""
