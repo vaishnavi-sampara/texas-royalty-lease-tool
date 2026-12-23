@@ -1,13 +1,30 @@
 name: refresh
+
 on:
   workflow_dispatch:
   push:
-    branches: [feature/refresh-automation]   # temporary, for testing, remove before merge
+    branches: [feature/refresh-automation]  # temporary, remove before merge
+
 permissions:
   contents: read
+
 jobs:
   refresh:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: df -h
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Disk before download
+        run: df -h
+
+      - name: Download RRC zip
+        run: |
+          time python -m pipeline.download_rrc --output data/raw/PDQ_DSV.zip
+          ls -l data/raw/PDQ_DSV.zip
+
+      - name: Disk after download
+        run: df -h
