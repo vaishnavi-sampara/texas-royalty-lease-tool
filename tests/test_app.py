@@ -11,7 +11,7 @@ from app.main import (
     load_cached_production,
 )
 
-APP_FILE = str(Path("app/main.py"))
+APP_FILE = str(Path(__file__).resolve().parent.parent / "app" / "main.py")
 
 
 def test_cached_sample_loaders_return_data() -> None:
