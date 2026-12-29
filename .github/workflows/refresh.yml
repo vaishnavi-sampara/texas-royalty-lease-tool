@@ -2,8 +2,6 @@ name: refresh
 
 on:
   workflow_dispatch:
-  push:
-    branches: [feature/refresh-automation]  # temporary, remove before merge
 
 permissions:
   contents: read
@@ -25,6 +23,11 @@ jobs:
         run: |
           time python -m pipeline.download_rrc --output data/raw/PDQ_DSV.zip
           ls -l data/raw/PDQ_DSV.zip
+
+      - name: Download EIA prices
+        env:
+          EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
+        run: python -m pipeline.download_prices --output-dir data/raw
 
       - name: Disk after download
         run: df -h
