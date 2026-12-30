@@ -1,0 +1,61 @@
+name: refresh
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Disk before download
+        run: df -h
+
+      - name: Download RRC zip
+        run: |
+          time python -m pipeline.download_rrc --output data/raw/PDQ_DSV.zip
+          ls -l data/raw/PDQ_DSV.zip
+
+      - name: Download EIA prices
+        env:
+          EIA_API_KEY: ${{ secrets.EIA_API_KEY }}
+        run: python -m pipeline.download_prices --output-dir data/raw
+
+      - name: Extract the tables the pipeline needs
+        run: |
+          unzip -j -o data/raw/PDQ_DSV.zip \
+            '*OG_LEASE_CYCLE_DATA_TABLE.dsv' \
+            '*OG_WELL_COMPLETION_DATA_TABLE.dsv' \
+            '*GP_DATE_RANGE_CYCLE_DATA_TABLE.dsv' \
+            -d data/raw
+          ls -l data/raw
+
+      - name: Install requirements
+        run: pip install -r requirements.txt
+
+      - name: Run pipeline
+        run: |
+          python -m pipeline.run_pipeline \
+            --output-dir data/refresh_output \
+            --rrc-download-date "$(date +%F)"
+
+      - name: Disk after pipeline
+        run: df -h
+
+      - name: Open alert issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create \
+            --title "Data refresh failed ($(date +%F))" \
+            --body "The refresh workflow failed. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
