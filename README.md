@@ -24,6 +24,7 @@ offers for their producing oil and gas interests using public data.
 4. Use the sample data in data/sample/ for development
 5. Read CONTRIBUTING.md before your first pull request
 6. To build the full tables, see docs/pipeline_guide.md; to load a new RRC dump, see docs/refresh_runbook.md
+7. To forecast a lease, see docs/forecasting_guide.md
 
 ## Project structure
 data/        raw (not in Git), processed, sample
