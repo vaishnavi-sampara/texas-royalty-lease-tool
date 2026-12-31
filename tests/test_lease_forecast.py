@@ -3,22 +3,33 @@
 The b limits and terminal decline here are test values, not recommendations.
 """
 
+from dataclasses import astuple
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from forecasting.arps_fits import arps_rate
+from forecasting.arps_fits import (
+    ArpsFit,
+    arps_rate,
+    fit_hyperbolic,
+    fit_quality,
+    monthly_nominal_decline,
+)
 from forecasting.backtest import cut_off_from_flags
 from forecasting.lease_forecast import (
     FORECAST_MONTHS,
+    GAP_HALF_LIFE,
     MONTHLY_COLUMNS,
     SUMMARY_COLUMNS,
     LeaseForecast,
     StreamForecast,
+    fit_curve,
     forecast_lease,
     forecast_stream,
+    forecast_volumes,
+    main,
 )
 from valuation.engine import calculate_monthly_royalty
 
@@ -124,12 +135,12 @@ def test_under_6_producing_months_has_no_forecast():
     assert np.isnan(forecast.volumes).all()
 
 
-def test_under_24_months_of_history_gets_a_caution():
-    forecast = run_oil(decline(1000, 23))
+def test_under_12_months_of_history_gets_a_caution():
+    forecast = run_oil(decline(1000, 11))
     assert forecast.status == "caution"
     assert list(forecast.reasons) == ["short_history"]
-    assert "only 23 months" in forecast.reasons["short_history"]
-    assert run_oil(decline(1000, 24)).status == "ok"
+    assert "only 11 months" in forecast.reasons["short_history"]
+    assert run_oil(decline(1000, 12)).status == "ok"
 
 
 def test_recent_restart_on_an_old_lease_gets_a_caution():
@@ -230,16 +241,21 @@ def test_erratic_production_gets_a_caution():
     assert "poor_fit" in forecast.reasons
 
 
-def test_poor_fit_starts_at_30_percent_error():
+def test_poor_fit_starts_at_35_percent_error():
     # Going up and down by a share of 1000 gives an error of about that share.
-    assert "poor_fit" not in run_oil([1250, 750] * 24).reasons
-    assert "poor_fit" in run_oil([1350, 650] * 24).reasons
+    assert "poor_fit" not in run_oil([1320, 680] * 24).reasons
+    assert "poor_fit" in run_oil([1380, 620] * 24).reasons
 
 
 def test_forecast_far_from_recent_production_gets_a_caution():
     # Production falls to a tenth 6 months before the cut-off.
     forecast = run_oil(decline(1000, 42, 0.99) + [60.0] * 6)
     assert forecast.status == "caution"
+    assert "well below" in forecast.reasons["off_recent_production"]
+
+
+def test_recent_production_above_the_curve_says_so():
+    forecast = run_oil(decline(1000, 42, 0.9) + [150.0] * 6)
     assert "well above" in forecast.reasons["off_recent_production"]
 
 
@@ -247,14 +263,13 @@ def test_steep_steady_decline_is_not_off_recent_production():
     assert run_oil(decline(1000, 48, 0.75)).status == "ok"
 
 
-def test_slower_than_the_terminal_decline_gets_a_caution():
-    slower, faster = np.exp(-0.005), np.exp(-0.007)   # the terminal decline is 0.006
-    assert list(run_oil(decline(1000, 48, slower)).reasons) == ["not_declining"]
-    assert run_oil(decline(1000, 48, faster)).status == "ok"
-
-
-def test_level_production_gets_a_caution():
-    assert list(run_oil([1000] * 48).reasons) == ["not_declining"]
+def test_level_production_declines_at_the_terminal_decline():
+    forecast = run_oil([1000] * 48)
+    assert forecast.status == "ok"
+    ratios = forecast.volumes[1:] / forecast.volumes[:-1]
+    # A little slower than the terminal decline, because the recent months are above the curve.
+    assert (ratios < 1).all()
+    assert ratios[-1] == pytest.approx(np.exp(-TERMINAL_DECLINE), abs=0.004)
 
 
 def test_failed_fit_passes_on_the_reason():
@@ -263,6 +278,90 @@ def test_failed_fit_passes_on_the_reason():
     forecast = run_oil(volumes)
     assert forecast.status == "no_forecast"
     assert "Some volumes are negative." in forecast.reasons["fit_failed"]
+
+
+# --- the curve and the move back to it ---
+
+def fitted(volumes: list[float]) -> tuple[pd.Series, ArpsFit]:
+    """A series from Jan 2020 and the curve fitted to it."""
+    fit_volumes = pd.Series(volumes, index=[month(i) for i in range(len(volumes))], dtype=float)
+    return fit_volumes, fit_curve(fit_volumes, B_BOUNDS, TERMINAL_DECLINE)
+
+
+@pytest.mark.parametrize("rate", [1.01, 1.0, np.exp(-0.005)])
+def test_curve_never_declines_slower_than_the_terminal_decline(rate):
+    fit_volumes, fit = fitted(decline(1000, 48, rate))
+    assert fit.ok
+    assert fit.di == TERMINAL_DECLINE
+    # The level is the one that fits best: a bit higher or lower is worse.
+    t = np.arange(48)
+    errors = [((k * fit.rate(t) - fit_volumes) ** 2).sum() for k in (0.99, 1, 1.01)]
+    assert min(errors) == errors[1]
+    expected = fit_quality(fit_volumes, fit.rate(t))
+    assert astuple(fit.quality) == pytest.approx(astuple(expected), nan_ok=True)
+
+
+def test_curve_at_the_terminal_decline_leaves_out_missing_months():
+    volumes = [1000.0] * 48
+    volumes[10] = volumes[47] = np.nan
+    fit_volumes, fit = fitted(volumes)
+    t = np.delete(np.arange(48), [10, 47])
+    shape = np.exp(-TERMINAL_DECLINE * t)
+    assert fit.qi == pytest.approx(1000 * shape.sum() / (shape**2).sum())
+    assert fit.n_months == 46
+
+
+def test_faster_decline_keeps_the_hyperbolic_fit():
+    fit_volumes, fit = fitted(decline(1000, 48))
+    assert fit == fit_hyperbolic(np.arange(48), fit_volumes, B_BOUNDS, TERMINAL_DECLINE)
+
+
+def test_forecast_starts_at_recent_production_and_moves_back_to_the_curve():
+    # The last 6 months are at half the level of the curve.
+    fit_volumes, fit = fitted(decline(1000, 48))
+    fit_volumes.iloc[-6:] *= 0.5
+    ratio = forecast_volumes(fit_volumes, fit, 120) / fit.rate(np.arange(48, 168))
+    assert ratio[0] == pytest.approx(0.5, rel=1e-3)
+    assert ratio[GAP_HALF_LIFE] == pytest.approx(0.5 ** 0.5, rel=1e-3)
+    assert ratio[2 * GAP_HALF_LIFE] == pytest.approx(0.5 ** 0.25, rel=1e-3)
+    assert ratio[-1] == pytest.approx(1, abs=0.01)
+
+
+def test_missing_recent_months_are_left_out_of_the_level():
+    fit_volumes, fit = fitted(decline(1000, 48))
+    fit_volumes.iloc[-6:] *= 0.5
+    fit_volumes.iloc[-2:] = np.nan
+    ratio = forecast_volumes(fit_volumes, fit, 1) / fit.rate(np.array([48]))
+    assert ratio[0] == pytest.approx(0.5, rel=1e-3)
+
+
+def test_no_recent_production_leaves_the_curve_as_it_is():
+    fit_volumes, fit = fitted(decline(1000, 48))
+    fit_volumes.iloc[-6:] = 0.0
+    assert forecast_volumes(fit_volumes, fit, 24) == pytest.approx(fit.rate(np.arange(48, 72)))
+
+
+# --- the agreed settings ---
+
+def test_agreed_settings_are_the_defaults():
+    lease = make_lease(decline(1000, 48), [0.0] * 48)
+    default = forecast_lease(lease, month(47)).monthly["oil_bbl"]
+    chosen = forecast_lease(lease, month(47), (0.5, 2.0), monthly_nominal_decline(0.07)).monthly["oil_bbl"]
+    assert len(default) == FORECAST_MONTHS
+    assert default.equals(chosen)
+    # In the last years, production falls 7% a year.
+    assert default.iloc[-1] / default.iloc[-13] == pytest.approx(0.93, abs=1e-3)
+
+
+def test_command_line_forecasts_one_lease(tmp_path, capsys):
+    path = tmp_path / "production.parquet"
+    make_lease(decline(1000, 48), [0.0] * 48).assign(is_complete=True).to_parquet(path)
+    main(["08-00001-O", "--input", str(path), "--months", "24"])
+    output = capsys.readouterr().out
+    assert "08-00001-O: ok" in output
+    assert "2024-01-01" in output   # the first forecast month
+    with pytest.raises(SystemExit, match="08-99999-O is not in"):
+        main(["08-99999-O", "--input", str(path)])
 
 
 # --- the whole lease ---

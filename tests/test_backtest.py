@@ -127,6 +127,22 @@ def test_later_significant_peak_is_chosen():
     assert not window.used_overall_peak
 
 
+def test_later_peak_has_to_reach_70_percent_of_the_maximum():
+    first = [400, 700] + decline(1000, 25)
+    volumes = series(first + [500, 600] + decline(650, 15, 0.93))
+    assert len(find_peaks(volumes)) == 2
+    assert choose_fit_window(volumes).start == month(2)
+    assert choose_fit_window(volumes, peak_fraction=0.5).start == month(29)
+
+
+def test_run_backtest_can_use_another_peak_rule():
+    oil = [400, 700] + decline(1000, 25) + [500, 600] + decline(650, 27, 0.93)
+    df = make_production({"08-00001-O": (oil, [0.0] * len(oil))})
+    starts = [run_backtest(df, peak_fraction=f)[0]["fit_start"].iloc[0] for f in (0.5, 0.7)]
+    assert starts == [month(29), month(2)]
+    assert run_backtest(df)[0]["fit_start"].iloc[0] == month(2)
+
+
 def test_later_peak_below_half_the_maximum_is_not_significant():
     first = [400, 700] + decline(1000, 25, 0.9)
     small_restart = [150, 300, 400] + decline(400, 15, 0.85)[1:]

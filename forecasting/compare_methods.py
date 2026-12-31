@@ -31,6 +31,10 @@ The limits on b were chosen with an earlier cut-off (--cut-off 2025-07), which
 keeps the latest 12 months for the final scores. The terminal decline mostly
 acts after the test window, so the backtest can't choose it; it is an assumption.
 
+The comparison was made before the tuning (forecasting/tuning_backtest.py), when a
+peak had to reach 50% of the maximum to start the fit window. It is now 70%, so a new
+run gives slightly different scores.
+
 Usage from the command line (reads data/processed/production.parquet):
     python -m forecasting.compare_methods
 """
@@ -62,10 +66,7 @@ from forecasting.backtest import (
     run_backtest,
     score,
 )
-
-B_MIN = 0.5   # lower limit on b
-B_MAX = 2.0   # upper limit on b
-ANNUAL_TERMINAL_DECLINE = 0.07   # slowest decline allowed, as an annual percentage (0.07 = 7%)
+from forecasting.defaults import ANNUAL_TERMINAL_DECLINE, B_MAX, B_MIN
 
 METHODS = ["exponential", "hyperbolic"]
 FORECASTS = [*METHODS, "flat"]   # flat is only a yardstick
