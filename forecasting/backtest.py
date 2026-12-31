@@ -8,7 +8,7 @@ different months.
 Rules used here:
 - Peaks are found on a 3-month centered rolling mean, so a one-month spike
   doesn't count. A peak has to stand out by at least 20% of the maximum.
-- The fit window starts at the last peak that reaches at least 50% of the
+- The fit window starts at the last peak that reaches at least 70% of the
   maximum (usually a refrac or restart) and runs to the end of training,
   keeping at most the last 48 months. If that leaves fewer than 6 months,
   the overall peak is used instead.
@@ -50,7 +50,7 @@ MIN_TRAIN_MONTHS = 24   # training months needed since first production
 MIN_PRODUCING_MONTHS = 6   # non-zero training months needed for a stream to be scored
 SMOOTHING_MONTHS = 3   # rolling mean used before looking for peaks
 PEAK_PROMINENCE = 0.2   # how far a peak must stand out, as a share of the series maximum
-PEAK_FRACTION = 0.5   # a peak this share of the maximum or more counts as significant
+PEAK_FRACTION = 0.7   # a peak this share of the maximum or more counts as significant
 MIN_FIT_MONTHS = 6   # shortest fit window allowed
 MAX_FIT_MONTHS = 48   # longest fit window allowed (the most recent months are kept)
 INACTIVE_MONTHS = 12   # a stream with no production in this many final training months is inactive
@@ -236,6 +236,7 @@ def backtest_lease(
     cut_off: pd.Timestamp,
     forecast: ForecastFn = exponential_forecast,
     test_months: int = TEST_MONTHS,
+    peak_fraction: float = PEAK_FRACTION,
 ) -> tuple[list[dict], list[dict]]:
     """Backtest one lease. Returns (result rows, skip rows), one per stream at most."""
     if test.empty:
@@ -262,7 +263,7 @@ def backtest_lease(
         if not (history.iloc[-INACTIVE_MONTHS:] > 0).any():
             skips.append({"lease_key": lease_key, "stream": stream, "reason": "inactive"})
             continue
-        window = choose_fit_window(history)
+        window = choose_fit_window(history, peak_fraction)
         if window is None:
             skips.append({"lease_key": lease_key, "stream": stream, "reason": "peak_too_recent"})
             continue
@@ -285,6 +286,7 @@ def run_backtest(
     cut_off: str | pd.Timestamp | None = None,
     forecast: ForecastFn = exponential_forecast,
     test_months: int = TEST_MONTHS,
+    peak_fraction: float = PEAK_FRACTION,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Backtest every lease. Returns (results, skips).
 
@@ -301,7 +303,7 @@ def run_backtest(
     for lease_key, lease_train in train.groupby("lease_key"):
         lease_test = test_by_lease.get(lease_key, empty_test)
         lease_results, lease_skips = backtest_lease(
-            lease_key, lease_train, lease_test, cut_off, forecast, test_months
+            lease_key, lease_train, lease_test, cut_off, forecast, test_months, peak_fraction
         )
         results.extend(lease_results)
         skips.extend(lease_skips)
