@@ -20,6 +20,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from app.search_leases import load_leases, search_leases
+from app.data_loader import DataPaths, get_configured_data_url, resolve_data_paths
+
+SOURCE_LABELS = {
+    "release": "GitHub Release (Processed)",
+    "local_processed": "Local Processed",
+    "sample": "Sample Data (District 08)",
+}
 
 DEFAULT_LEASES_PATH = REPO_ROOT / "data" / "sample" / "leases.parquet"
 DEFAULT_PRODUCTION_PATH = REPO_ROOT / "data" / "sample" / "production.parquet"
@@ -87,6 +94,7 @@ def render_sidebar(
     leases_df: pd.DataFrame,
     production_df: pd.DataFrame,
     prices_df: pd.DataFrame,
+    data_paths: DataPaths | None = None,
 ) -> str:
     """Render sidebar navigation, cached dataset status, and PRD disclaimer."""
     st.sidebar.title("TX Royalty Tool")
@@ -100,11 +108,15 @@ def render_sidebar(
     st.sidebar.subheader("Dataset Status (Cached)")
     complete_months = production_df.loc[production_df["is_complete"], "year_month"]
     latest_complete = complete_months.max().strftime("%b %Y") if not complete_months.empty else "N/A"
+    source_label = SOURCE_LABELS.get(data_paths.source, "Sample Data") if data_paths else "Sample Data"
     st.sidebar.caption(
-        f"- **Sample Leases:** {len(leases_df):,} (District 08)\n"
+        f"- **Data Source:** {source_label}\n"
+        f"- **Leases Loaded:** {len(leases_df):,}\n"
         f"- **Complete Production Thru:** {latest_complete}\n"
         f"- **EIA Price Months:** {len(prices_df):,}"
     )
+    if data_paths and data_paths.warning:
+        st.sidebar.warning(data_paths.warning)
 
     st.sidebar.divider()
     st.sidebar.warning(DISCLAIMER_TEXT)
@@ -279,14 +291,15 @@ def main() -> None:
     )
     st.title("Texas Royalty Lease Evaluation Tool")
 
-    leases_df = load_cached_leases()
-    production_df = load_cached_production()
-    prices_df = load_cached_prices()
+    data_paths = resolve_data_paths(base_url=get_configured_data_url())
+    leases_df = load_cached_leases(str(data_paths.leases_path))
+    production_df = load_cached_production(str(data_paths.production_path))
+    prices_df = load_cached_prices(str(data_paths.prices_path))
 
     if "active_lease_key" not in st.session_state:
         st.session_state["active_lease_key"] = None
 
-    nav_choice = render_sidebar(leases_df, production_df, prices_df)
+    nav_choice = render_sidebar(leases_df, production_df, prices_df, data_paths=data_paths)
 
     if nav_choice == "Methodology & Assumptions":
         render_methodology()
